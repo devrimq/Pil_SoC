@@ -118,12 +118,20 @@ float vBuffer[FILTER_SAMPLES];
 float iBuffer[FILTER_SAMPLES];
 int bufIndex = 0;
 
-float currentV = 0.0f;
-float currentI = 0.0f;
-float currentP = 0.0f;
-float socOCV   = 0.0f;
-float soc3Pt   = 0.0f;
+struct SoC3PtDetail {
+    float s1, s2, s3;
+    float w1, w2, w3;
+    const char* method;
+};
+
+float currentV      = 0.0f;
+float currentI      = 0.0f;
+float currentP      = 0.0f;
+float currentVocEst = 0.0f;
+float socOCV        = 0.0f;
+float soc3Pt        = 0.0f;
 MeasureMode currentMode = MODE_NO_BATTERY;
+SoC3PtDetail last3Pt    = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, "PIL_YOK"};
 
 bool isRecording = false;
 bool inaReady    = false;
@@ -212,6 +220,7 @@ float hesaplaSoC_3Nokta(float v_yuk, float i_yuk) {
     }
 
     if (minDist[0] < 0.0001f) {
+        last3Pt = {gridData[minIdx[0]].soc, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, "TAM_NOKTA"};
         return gridData[minIdx[0]].soc;
     }
 
@@ -232,6 +241,10 @@ float hesaplaSoC_3Nokta(float v_yuk, float i_yuk) {
 
         // Ucgenin icinde veya yakininda ise dogrusal katsayilari kullan
         if (w1 >= -0.5f && w1 <= 1.5f && w2 >= -0.5f && w2 <= 1.5f && w3 >= -0.5f && w3 <= 1.5f) {
+            last3Pt = {
+                gridData[minIdx[0]].soc, gridData[minIdx[1]].soc, gridData[minIdx[2]].soc,
+                w1, w2, w3, "DOGRUSAL"
+            };
             float linearSoC = w1 * gridData[minIdx[0]].soc
                             + w2 * gridData[minIdx[1]].soc
                             + w3 * gridData[minIdx[2]].soc;
@@ -240,15 +253,24 @@ float hesaplaSoC_3Nokta(float v_yuk, float i_yuk) {
     }
 
     // Yedek (3 nokta dogrusal dizilmisse veya izgara disindaysa): mesafe agirlikli (IDW)
-    float sumWeights  = 0.0f;
-    float weightedSoC = 0.0f;
+    float rawW[3];
+    float sumWeights = 0.0f;
     for (int j = 0; j < 3; j++) {
-        float w = 1.0f / (minDist[j] + 1e-5f);
-        weightedSoC += w * gridData[minIdx[j]].soc;
-        sumWeights  += w;
+        rawW[j] = 1.0f / (minDist[j] + 1e-5f);
+        sumWeights += rawW[j];
     }
+    float nw0 = rawW[0] / sumWeights;
+    float nw1 = rawW[1] / sumWeights;
+    float nw2 = rawW[2] / sumWeights;
 
-    float result = weightedSoC / sumWeights;
+    last3Pt = {
+        gridData[minIdx[0]].soc, gridData[minIdx[1]].soc, gridData[minIdx[2]].soc,
+        nw0, nw1, nw2, "IDW"
+    };
+
+    float result = nw0 * gridData[minIdx[0]].soc
+                 + nw1 * gridData[minIdx[1]].soc
+                 + nw2 * gridData[minIdx[2]].soc;
     return constrain(result, 0.0f, 100.0f);
 }
 
@@ -369,7 +391,9 @@ void handleRecord() {
         if (state == 1 && !isRecording) {
             File f = LittleFS.open(CSV_FILE_PATH, "w");
             if (f) {
-                f.println("Sure_sn;Mod;V_yuk_V;Akim_A;Guc_W;SoC_OCV_Yuzde;SoC_3Pt_Yuzde");
+                // UTF-8 BOM + Turkce Excel uyumlu (;) ayiricili baslik
+                f.print("\xEF\xBB\xBF");
+                f.println("Sure_sn;Sure_dk;Mod;V_yuk_V;Akim_A;Guc_W;V_OC_tahmin_V;SoC_OCV_Yuzde;Komsu1_SoC;w1;Komsu2_SoC;w2;Komsu3_SoC;w3;Yontem_3Pt;SoC_3Pt_Yuzde");
                 f.close();
                 recordStartTime = millis();
                 isRecording = true;
@@ -481,21 +505,27 @@ void loop() {
             currentP = currentV * currentI;
 
             if (currentV < V_NO_BATTERY_THRESHOLD) {
-                currentMode = MODE_NO_BATTERY;
-                socOCV = 0.0f;
-                soc3Pt = 0.0f;
+                currentMode   = MODE_NO_BATTERY;
+                currentVocEst = 0.0f;
+                socOCV        = 0.0f;
+                soc3Pt        = 0.0f;
+                last3Pt       = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, "PIL_YOK"};
             } else if (currentI < I_LOAD_THRESHOLD) {
-                currentMode = MODE_IDLE;
-                socOCV = hesaplaSoC_OCV(currentV, 0.0f);
-                soc3Pt = socOCV; // Bosta 3-nokta sapmasini engeller
+                currentMode   = MODE_IDLE;
+                currentVocEst = currentV;
+                socOCV        = hesaplaSoC_OCV(currentV, 0.0f);
+                soc3Pt        = socOCV; // Bosta 3-nokta sapmasini engeller
+                last3Pt       = {socOCV, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, "BOSTA"};
             } else {
-                currentMode = MODE_LOADED;
-                socOCV = hesaplaSoC_OCV(currentV, currentI);
-                soc3Pt = hesaplaSoC_3Nokta(currentV, currentI);
+                currentMode   = MODE_LOADED;
+                currentVocEst = currentV + (currentI * R_TOP);
+                socOCV        = hesaplaSoC_OCV(currentV, currentI);
+                soc3Pt        = hesaplaSoC_3Nokta(currentV, currentI);
             }
 
-            Serial.printf("[%s] V: %.2fV | I: %.2fA | SoC_OCV: %.1f%% | SoC_3Pt: %.1f%%\n",
-                          modeCsvText(currentMode), currentV, currentI, socOCV, soc3Pt);
+            Serial.printf("[%s] V: %.2fV | I: %.2fA | Voc: %.2fV | SoC_OCV: %.1f%% | SoC_3Pt: %.1f%% (%s)\n",
+                          modeCsvText(currentMode), currentV, currentI, currentVocEst,
+                          socOCV, soc3Pt, last3Pt.method);
         }
 
         updateOLED();
@@ -504,9 +534,19 @@ void loop() {
             File f = LittleFS.open(CSV_FILE_PATH, "a");
             if (f) {
                 unsigned long elapsedSec = (millis() - recordStartTime) / 1000;
-                f.printf("%lu;%s;%.3f;%.3f;%.3f;%.2f;%.2f\n",
-                         elapsedSec, modeCsvText(currentMode),
-                         currentV, currentI, currentP, socOCV, soc3Pt);
+                float elapsedMin = elapsedSec / 60.0f;
+                char line[220];
+                snprintf(line, sizeof(line),
+                         "%lu;%.2f;%s;%.3f;%.3f;%.3f;%.3f;%.2f;%.1f;%.4f;%.1f;%.4f;%.1f;%.4f;%s;%.2f\n",
+                         elapsedSec, elapsedMin, modeCsvText(currentMode),
+                         currentV, currentI, currentP, currentVocEst, socOCV,
+                         last3Pt.s1, last3Pt.w1, last3Pt.s2, last3Pt.w2, last3Pt.s3, last3Pt.w3,
+                         last3Pt.method, soc3Pt);
+                // Turkce Excel'de cift tiklamayla sayi olarak acilmasi icin '.' -> ','
+                for (char* p = line; *p; p++) {
+                    if (*p == '.') *p = ',';
+                }
+                f.print(line);
                 f.close();
             }
         }
