@@ -2,21 +2,21 @@
 #include <Wire.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <DNSServer.h>
 #include <LittleFS.h>
 #include <Adafruit_INA219.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 
-// --- DONANIM PINLERI ---
-#define OLED_SDA  D2
-#define OLED_SCL  D1
-#define INA_SDA   D4
-#define INA_SCL   D5
+// --- DONANIM PINLERI (Ortak I2C Hatti: OLED 0x3C + INA219 0x40) ---
+#define I2C_SDA   D2   // GPIO4 -> OLED SDA + INA219 SDA
+#define I2C_SCL   D1   // GPIO5 -> OLED SCL + INA219 SCL
 #define OLED_ADDR 0x3C
 
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 Adafruit_INA219  ina219(0x40);
 ESP8266WebServer server(80);
+DNSServer        dnsServer;
 
 // --- TEMEL SABITLER ---
 const char* AP_SSID       = "Pil_SoC";
@@ -74,7 +74,6 @@ float prevLogP = -1.0f, totalEnergyJ = 0.0f, drawnMah = 0.0f;
 
 // --- 1. SENSOR OKUMA ---
 void readINA219(float &vOut, float &iOut) {
-    Wire.begin(INA_SDA, INA_SCL);
     float v = ina219.getBusVoltage_V() + (ina219.getShuntVoltage_mV() / 1000.0f);
     float i = fabsf(ina219.getCurrent_mA() / 1000.0f);
     vOut = (v < 0.0f) ? 0.0f : v;
@@ -179,7 +178,6 @@ void updateMeasurements() {
 
 // --- 5. OLED GUNCELLEME ---
 void updateOLED() {
-    Wire.begin(OLED_SDA, OLED_SCL);
     display.clearDisplay();
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
@@ -219,7 +217,7 @@ void logCsvRow() {
              nowSec / 60.0f, curVoc, curV, curI, curP, dt,
              stepJ, totalEnergyJ, drawnMah, socOCV, soc3Pt, curMod);
 
-    for (char* p = line; *p; p++) if (*p == '.') *p = ','; // Turkce Excel ondalik virgul
+    for (char* p = line; *p; p++) if (*p == '.') *p = ',';
     f.print(line);
     f.close();
 }
@@ -228,7 +226,7 @@ void logCsvRow() {
 const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html lang="tr"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pil SoC</title>
+<title>SoC</title>
 <style>
   body{font-family:Arial,sans-serif;background:#121212;color:#fff;text-align:center;margin:0;padding:15px}
   h2{color:#00e676;margin:4px 0}
@@ -240,7 +238,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   .btn{padding:11px 15px;font-size:.95em;border:none;border-radius:8px;cursor:pointer;margin:4px;font-weight:bold;text-decoration:none;display:inline-block}
   .b1{background:#00c853;color:#000}.b2{background:#ff5252;color:#fff}.b3{background:#2979ff;color:#fff}
 </style></head><body>
-  <h2>Pil SoC</h2>
+  <h2>SoC</h2>
   <div class="badge" id="mod">--</div>
   <div class="grid">
     <div class="card">Gerilim<div class="val" id="v">0.00 V</div></div>
@@ -309,7 +307,7 @@ void handleDownload() {
         return;
     }
     File f = LittleFS.open(CSV_FILE_PATH, "r");
-    server.sendHeader("Content-Disposition", "attachment; filename=Pil_SoC_Desarj.csv");
+    server.sendHeader("Content-Disposition", "attachment; filename=SoC_Desarj.csv");
     server.streamFile(f, "text/csv");
     f.close();
 }
@@ -319,38 +317,47 @@ void setup() {
     Serial.begin(115200);
     delay(200);
 
-    Wire.begin(OLED_SDA, OLED_SCL);
+    Wire.begin(I2C_SDA, I2C_SCL); // Tek ortak I2C hatti (OLED + INA219)
+
     if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
         display.clearDisplay();
         display.setTextSize(1);
         display.setTextColor(SSD1306_WHITE);
         display.setCursor(0, 20);
-        display.println("Pil_SoC Basliyor...");
+        display.println("SoC Basliyor...");
         display.display();
     }
 
     fsReady = LittleFS.begin();
 
-    Wire.begin(INA_SDA, INA_SCL);
     if (ina219.begin()) {
         inaReady = true;
         ina219.setCalibration_32V_2A();
+        Serial.println("INA219 hazir (D1/D2 ortak I2C).");
         float v0 = 0.0f, i0 = 0.0f;
         readINA219(v0, i0);
         for (int k = 0; k < FILTER_N; k++) { vBuf[k] = v0; iBuf[k] = i0; }
+    } else {
+        Serial.println("HATA: INA219 bulunamadi! (D1/D2 ve 3V3/GND kontrol et)");
     }
 
     WiFi.mode(WIFI_AP);
     WiFi.softAP(AP_SSID, AP_PASS);
+    dnsServer.start(53, "*", WiFi.softAPIP()); // Captive Portal: tum istekleri 192.168.4.1'e yonlendirir
 
     server.on("/",         []() { server.send_P(200, "text/html", INDEX_HTML); });
     server.on("/data",     handleData);
     server.on("/record",   handleRecord);
     server.on("/download", handleDownload);
+    server.onNotFound([]() {
+        server.sendHeader("Location", "http://192.168.4.1/", true);
+        server.send(302, "text/plain", "");
+    });
     server.begin();
 }
 
 void loop() {
+    dnsServer.processNextRequest();
     server.handleClient();
 
     static unsigned long tSample = 0, tUpdate = 0;
